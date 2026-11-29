@@ -931,13 +931,54 @@ export class ApiBackend extends SyncBackend {
           const verdict = await this.checkRemoteHistory(cachedHeadSha, currentHeadSha);
           this.log('Remote history check:', verdict);
           if (verdict === 'reset') return this.remoteResetResult();
+
           if (verdict === 'unverifiable') {
-            return {
-              success: false,
-              code: 'unverifiable',
-              message: t('sync.reset.unverifiable'),
-              error: new Error('Unable to verify remote history'),
-            };
+            // Collect the cached paths that vanished from the remote - the
+            // only signal that prompted this check.
+            const missingCachedPaths = new Set<string>();
+            for (const path of cachedKnown.keys()) {
+              if (!remoteMap.has(path) && !this.shouldIgnore(path)) {
+                missingCachedPaths.add(path);
+              }
+            }
+            for (const path of cachedRemoteShas.keys()) {
+              if (!remoteMap.has(path) && !this.shouldIgnore(path)) {
+                missingCachedPaths.add(path);
+              }
+            }
+
+            // Nothing vanished: the remote is merely ahead and every cached
+            // path is still present, so the normal diff below is safe.
+            if (missingCachedPaths.size === 0) {
+              this.log('History unverifiable but no cached path is missing - proceeding');
+            } else {
+              // Ask the compare endpoint whether the range really removed
+              // every missing path. Only a complete, ancestry-confirmed
+              // answer lets the sync proceed; anything less stays
+              // unverifiable.
+              const removedPaths = await this.getRemovedPaths(cachedHeadSha, currentHeadSha);
+              const unexplained = removedPaths
+                ? [...missingCachedPaths].filter(path => !removedPaths.has(path))
+                : null;
+
+              if (!removedPaths || (unexplained && unexplained.length > 0)) {
+                this.log('History unverifiable and the missing paths are not fully explained', {
+                  missing: missingCachedPaths.size,
+                  removed: removedPaths ? removedPaths.size : null,
+                  unexplained: unexplained ? unexplained.length : null,
+                });
+                return {
+                  success: false,
+                  code: 'unverifiable',
+                  message: t('sync.reset.unverifiable'),
+                  error: new Error('Unable to verify remote history'),
+                };
+              }
+              this.log('History unverifiable, but the compare API accounts for every missing path - proceeding', {
+                missing: missingCachedPaths.size,
+                removed: removedPaths.size,
+              });
+            }
           }
           // healthy: cached HEAD is an ancestor of the current tip, so the
           // deletions observed below are genuine - proceed normally
@@ -1669,6 +1710,7 @@ export class ApiBackend extends SyncBackend {
       }
 
       // Step 12: Delete files that were deleted remotely
+      const dirsToPrune = new Set<string>();
       for (const path of actions.deleteFromLocal) {
         if (this.shouldIgnore(path)) continue;
         try {
@@ -1676,8 +1718,38 @@ export class ApiBackend extends SyncBackend {
           this.stateManager.removeFileState(path);
           deleted++;
           this.log('Deleted locally:', path);
+
+          // A remotely deleted directory becomes a set of deleted files.
+          // Remember its parents so folders that end up empty can be removed
+          // too - otherwise the local vault keeps an empty shell that the
+          // remote no longer has.
+          let dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+          while (dir) {
+            dirsToPrune.add(dir);
+            dir = dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '';
+          }
         } catch (e) {
           errors.push(`delete local ${path}: ${getErrorMessage(e)}`);
+        }
+      }
+
+      // Prune deepest directories first so nested empty folders collapse in
+      // one pass. Only directories that contained deleted files are
+      // considered; unrelated empty folders are left alone.
+      const pruneOrder = [...dirsToPrune].sort(
+        (a, b) => b.split('/').length - a.split('/').length || b.localeCompare(a)
+      );
+      for (const dir of pruneOrder) {
+        try {
+          const listing = await this.vault.adapter.list(dir);
+          if (listing.files.length === 0 && listing.folders.length === 0) {
+            // rmdir is non-recursive by design here: the folder is verified
+            // empty just above, so a recursive delete can never fire.
+            await this.vault.adapter.rmdir(dir, false);
+            this.log('Removed empty directory:', dir);
+          }
+        } catch (e) {
+          this.log('Failed to remove empty directory', dir, getErrorMessage(e));
         }
       }
 
@@ -2884,6 +2956,49 @@ export class ApiBackend extends SyncBackend {
     }
 
     return renames;
+  }
+
+  /**
+   * Paths removed on the remote between two commits, using the provider's
+   * compare endpoint.
+   *
+   * Returns `null` when the range cannot be computed reliably - unsupported
+   * provider, API error, or a response that may have been truncated. Callers
+   * must treat `null` as "no evidence", never as "nothing was deleted".
+   */
+  private async getRemovedPaths(baseSha: string, headSha: string): Promise<Set<string> | null> {
+    // Only GitHub is used here: its compare endpoint reports `status`, which
+    // proves the base commit is an ancestor ("ahead"/"identical") rather
+    // than an unrelated lineage ("diverged"). Without that proof the diff
+    // must not be used - a reset repo could otherwise look like a set of
+    // legitimate deletions. GitLab/Gitea/Gitee have no equivalent guarantee
+    // in their compare responses, so they stay on the conservative path.
+    if (this.config.provider !== 'github') return null;
+
+    try {
+      const data = await this.apiRequest<Record<string, unknown>>('GET',
+        `/repos/${this.config.repo}/compare/${baseSha}...${headSha}`
+      );
+      const status = data?.status;
+      if (status !== 'ahead' && status !== 'identical') return null;
+
+      const files = data?.files;
+      if (!Array.isArray(files)) return null;
+      // GitHub caps the compare diff at 300 files; a full response may be
+      // truncated, so it cannot be used as proof.
+      if (files.length >= 300) return null;
+
+      const removed = new Set<string>();
+      for (const file of files as Array<Record<string, unknown>>) {
+        if (file.status === 'removed' && typeof file.filename === 'string') {
+          removed.add(file.filename);
+        }
+      }
+      return removed;
+    } catch (error) {
+      this.log('getRemovedPaths: compare unavailable:', getErrorMessage(error));
+      return null;
+    }
   }
 
   /**
