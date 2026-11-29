@@ -352,11 +352,28 @@ export class ApiBackend extends SyncBackend {
       );
       return !Array.isArray(branches) || branches.length === 0;
     } catch (error) {
-      // 404 or 409 means empty repo (GitHub returns 409 "Git Repository is empty")
+      // 409 is GitHub's "Git Repository is empty" - definitive.
       const msg = getErrorMessage(error);
-      if (msg.includes('404') || msg.includes('409')) {
-        this.log('Repository is empty (no branches found)');
+      if (msg.includes('409')) {
+        this.log('Repository is empty (409)');
         return true;
+      }
+      // A 404 on the branch list may mean an empty repo (some providers) or
+      // a missing/unauthorized repository. Only report "empty" when the
+      // repository itself is reachable, otherwise a stale URL or a
+      // permission problem would be mistaken for a wiped remote and trigger
+      // the reset prompt.
+      if (msg.includes('404')) {
+        const repoPath = this.config.provider === 'gitlab'
+          ? `/projects/${this.gitlabProjectId()}`
+          : `/repos/${this.config.repo}`;
+        try {
+          await this.apiRequest('GET', repoPath);
+          this.log('No branches returned; repository is reachable - treating as empty');
+          return true;
+        } catch {
+          throw error;
+        }
       }
       // Other errors (network, auth) -> rethrow
       throw error;
@@ -486,10 +503,14 @@ export class ApiBackend extends SyncBackend {
   }
 
   /**
-   * Create a tree with multiple files
+   * Create a tree with multiple entries.
+   *
+   * With `baseTree`, entries not listed are inherited from the base tree, so
+   * a deletion must be expressed as an explicit entry with `sha: null` -
+   * simply omitting the path leaves it in place.
    */
   private async createTree(
-    items: Array<{ path: string; sha: string; mode?: string }>,
+    items: Array<{ path: string; sha: string | null; mode?: string }>,
     baseTree?: string
   ): Promise<string> {
     const treeItems = items.map(item => ({
@@ -1283,16 +1304,6 @@ export class ApiBackend extends SyncBackend {
 
       if (filesToPush.length > 0 || filesToDelete.length > 0) {
         try {
-          // Get current commit SHA - only GitHub's deletion flow needs it
-          let currentCommitSha: string | undefined;
-          if (this.config.provider === 'github') {
-            const refData = await this.apiRequest<GitRef | GitRef[]>('GET',
-              `/repos/${this.config.repo}/git/refs/heads/${this.config.branch}`
-            );
-            const branchInfo = (Array.isArray(refData) ? refData[0] : refData);
-            currentCommitSha = branchInfo?.object?.sha;
-          }
-
           // Step 10a: Calculate file sizes and check for large files
           const BATCH_SIZE_THRESHOLD = 100 * 1024 * 1024; // 100MB
           const filesWithSize: Array<{ path: string; size: number }> = [];
@@ -1559,26 +1570,9 @@ export class ApiBackend extends SyncBackend {
             if (filesToDelete.length > 0) {
               this.log(`Processing ${filesToDelete.length} file deletions`);
               try {
-                const currentTree = await this.apiRequest<GitTreeResponse>('GET',
-                  `/repos/${this.config.repo}/git/trees/${currentCommitSha}`
-                );
+                await this.deletePathsViaGitDataApi(filesToDelete);
 
-                const deleteSet = new Set(filesToDelete);
-                const treeItems = [];
-
-                if (currentTree.tree) {
-                  for (const item of currentTree.tree) {
-                    if (item.type === 'blob' && !deleteSet.has(item.path)) {
-                      treeItems.push({ path: item.path, sha: item.sha });
-                    }
-                  }
-                }
-
-                const treeSha = await this.createTree(treeItems, currentCommitSha);
-                const commitMessage = this.buildCommitMessage();
-                const commitSha = await this.createCommit(commitMessage, treeSha, currentCommitSha);
-                await this.updateRef(this.config.branch, commitSha);
-
+                // Only touch the cache after the commit actually landed
                 for (const path of filesToDelete) {
                   this.stateManager.removeFileState(path);
                   this.stateManager.removeRemoteSha(path);
@@ -2166,6 +2160,48 @@ export class ApiBackend extends SyncBackend {
   }
 
   /**
+   * Delete remote paths in a single GitHub Git Data API commit.
+   *
+   * The create-tree endpoint inherits every entry that is not listed in the
+   * `tree` array from `base_tree`. Re-listing the survivors therefore keeps
+   * the deleted files alive; each deletion must be sent as an explicit entry
+   * with `sha: null`.
+   */
+  private async deletePathsViaGitDataApi(
+    paths: string[]
+  ): Promise<string> {
+    // Resolve the tip now, not the pre-batch snapshot: the file batches in
+    // this same sync have already advanced the branch, and committing on top
+    // of the old tip would drop those pushed files.
+    const parentCommitSha = await this.getBranchHeadSha();
+    if (!parentCommitSha) {
+      throw new Error('Branch HEAD is unknown, cannot delete files');
+    }
+
+    // base_tree expects a tree object - resolve the commit's tree SHA
+    const commitData = await this.apiRequest<{ tree?: { sha?: string } }>('GET',
+      `/repos/${this.config.repo}/git/commits/${parentCommitSha}`
+    );
+    const baseTreeSha = commitData?.tree?.sha;
+    if (!baseTreeSha) {
+      throw new Error('Unable to resolve the base tree SHA for deletion');
+    }
+
+    const treeSha = await this.createTree(
+      paths.map(path => ({ path, sha: null })),
+      baseTreeSha
+    );
+    const commitSha = await this.createCommit(
+      this.buildCommitMessage(),
+      treeSha,
+      parentCommitSha
+    );
+    await this.updateRef(this.config.branch, commitSha);
+    this.log(`deletePathsViaGitDataApi: deleted ${paths.length} path(s) in commit ${commitSha}`);
+    return commitSha;
+  }
+
+  /**
    * Upload files using Contents API (one file at a time)
    * Fallback when Git Data API is not supported.
    */
@@ -2625,10 +2661,12 @@ export class ApiBackend extends SyncBackend {
 
       return { tree: fileMap, headSha };
     } catch (error) {
-      // 404 or 409 means empty repo (no branch refs) - return empty map
-      // GitHub returns 409 "Git Repository is empty" for empty repos
+      // 409 is GitHub's "Git Repository is empty". A 404 means the branch or
+      // repository could not be found - treating that as an empty remote
+      // would let a typo, a renamed branch or a transient error surface as a
+      // "remote reset" prompt, so it must fail loudly instead.
       const msg = getErrorMessage(error);
-      if (msg.includes('404') || msg.includes('409')) {
+      if (msg.includes('409')) {
         this.logger.warn('Remote tree request failed — treating as empty repo', {
           repo: this.config.repo,
           branch: this.config.branch,
@@ -2649,7 +2687,8 @@ export class ApiBackend extends SyncBackend {
     const fileMap = new Map<string, string>();
     const projectId = this.gitlabProjectId();
 
-    // Head commit SHA (404 means empty repo - no branches yet)
+    // Head commit SHA. GitLab answers 404 both for an empty repository and
+    // for a missing branch, so only the former may be treated as empty.
     let headSha = '';
     try {
       const branchData = await this.apiRequest<{ commit?: { id?: string } }>('GET',
@@ -2659,8 +2698,15 @@ export class ApiBackend extends SyncBackend {
     } catch (error) {
       const msg = getErrorMessage(error);
       if (!msg.includes('404')) throw error;
-      this.log('Remote tree: empty repository (no branches)');
-      return { tree: fileMap, headSha: '' };
+
+      const branches = await this.apiRequest<Array<{ name?: string }>>('GET',
+        `/projects/${projectId}/repository/branches`
+      );
+      if (Array.isArray(branches) && branches.length === 0) {
+        this.log('Remote tree: empty repository (no branches)');
+        return { tree: fileMap, headSha: '' };
+      }
+      throw new Error(`Branch not found: ${this.config.branch}`);
     }
 
     const MAX_PAGES = 1000;
