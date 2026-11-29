@@ -783,6 +783,14 @@ export class ApiBackend extends SyncBackend {
       }
 
       this.stateManager.setRepoId(this.buildRepoId());
+      // Keep the cached HEAD in step with the tip this push produced (the
+      // mirror/reset flow relies on the same baseline semantics as sync()).
+      try {
+        const headSha = await this.getBranchHeadSha();
+        if (headSha) this.stateManager.setLastSyncHeadSha(headSha);
+      } catch (error) {
+        this.log('Failed to read post-push HEAD:', getErrorMessage(error));
+      }
       await this.stateManager.save();
 
       if (errors.length > 0) {
@@ -1698,7 +1706,22 @@ export class ApiBackend extends SyncBackend {
         delete remoteShas[path];
       }
       this.stateManager.setAllRemoteShas(remoteShas);
-      this.stateManager.setLastSyncHeadSha(currentHeadSha);
+
+      // Record the real post-write tip. currentHeadSha was captured in Step 2
+      // and predates this sync's own commits, so storing it leaves the next
+      // sync checking ancestry against a generation that may sit on a merged
+      // side branch. Only pay for the extra request when the sync wrote to
+      // the remote; otherwise the snapshot is still the current tip.
+      let syncedHeadSha = currentHeadSha;
+      if (pushedThisSync.size > 0 || deletedThisSync.size > 0) {
+        try {
+          const freshHead = await this.getBranchHeadSha();
+          if (freshHead) syncedHeadSha = freshHead;
+        } catch (error) {
+          this.log('Failed to read post-sync HEAD, keeping pre-sync value:', getErrorMessage(error));
+        }
+      }
+      this.stateManager.setLastSyncHeadSha(syncedHeadSha);
 
       // Step 14: Save sync state
       this.stateManager.setRepoId(this.buildRepoId());
@@ -2516,6 +2539,35 @@ export class ApiBackend extends SyncBackend {
   }
 
   /**
+   * Get the current HEAD commit SHA of the configured branch.
+   * Returns '' when the branch/repository has no commits yet.
+   */
+  private async getBranchHeadSha(): Promise<string> {
+    if (this.config.provider === 'gitlab') {
+      const branchData = await this.apiRequest<{ commit?: { id?: string } }>('GET',
+        `/projects/${this.gitlabProjectId()}/repository/branches/${encodeURIComponent(this.config.branch)}`
+      );
+      return branchData?.commit?.id || '';
+    }
+
+    if (this.config.provider === 'gitea' || this.config.provider === 'gitee') {
+      const branchData = await this.apiRequest<Record<string, unknown>>('GET',
+        `/repos/${this.config.repo}/branches/${this.config.branch}`,
+        { silentNotFound: true }
+      );
+      const commit = branchData?.commit as Record<string, unknown> | undefined;
+      // Gitea uses commit.id, GitHub/Gitee use commit.sha
+      return (commit?.sha as string) || (commit?.id as string) || '';
+    }
+
+    const refData = await this.apiRequest<GitRef | GitRef[]>('GET',
+      `/repos/${this.config.repo}/git/refs/heads/${this.config.branch}`
+    );
+    const branchInfo = Array.isArray(refData) ? refData[0] : refData;
+    return branchInfo?.object?.sha || '';
+  }
+
+  /**
    * Get remote file tree with SHAs using Git Tree API (single API call)
    * This is much more efficient than fetching each file individually
    */
@@ -2813,74 +2865,98 @@ export class ApiBackend extends SyncBackend {
   }
 
   /**
-   * Get the parent commit SHAs of a commit (empty for a root commit).
+   * Get the parent commit SHAs of a commit.
+   *
+   * - `[]` for a root commit (the API returns an empty parents array)
+   * - `null` when the response does not expose parent information, so an
+   *   unexpected payload is never mistaken for a root commit
+   *
    * GitHub/Gitea expose `parents` on the commit endpoint; GitLab uses
    * `parent_ids` on the same-shaped response.
    */
-  private async getCommitParents(sha: string): Promise<string[]> {
+  private async getCommitParents(sha: string): Promise<string[] | null> {
     if (this.config.provider === 'gitlab') {
       const data = await this.apiRequest<Record<string, unknown>>('GET',
         `/projects/${this.gitlabProjectId()}/repository/commits/${sha}`
       );
       const ids = data?.parent_ids;
-      return Array.isArray(ids) ? ids as string[] : [];
+      if (!Array.isArray(ids)) return null;
+      return ids.filter((id): id is string => typeof id === 'string' && id !== '');
     }
     const data = await this.apiRequest<Record<string, unknown>>('GET',
       `/repos/${this.config.repo}/commits/${sha}`
     );
     const parents = data?.parents;
-    if (!Array.isArray(parents)) return [];
+    if (!Array.isArray(parents)) return null;
     return (parents as Array<Record<string, unknown>>)
       .map(p => typeof p?.sha === 'string' ? p.sha : '')
       .filter(s => s !== '');
   }
 
   /**
-   * Walk the remote first-parent chain from `currentHeadSha` up to
-   * `cachedHeadSha` (max 500 steps) to verify the cached HEAD still exists in
-   * the remote lineage.
+   * Verify that `cachedHeadSha` is an ancestor of `currentHeadSha` by walking
+   * **every** parent link (breadth-first, max 1000 commits).
    *
-   * - healthy: cached HEAD is an ancestor of the current tip (deletions seen
-   *   in the diff are genuine - proceed)
-   * - reset: walked to the root without finding the cached HEAD (history was
-   *   rewritten/recreated - ask the user, never propagate "deletions")
-   * - unverifiable: exceeded the step limit, hit a cycle, or the API failed
-   *   (refuse to guess - skip the sync)
+   * - healthy: cached HEAD is reachable from the current tip, so the files
+   *   missing from the remote tree were genuinely deleted remotely - proceed
+   * - reset: the whole reachable graph was walked without finding the cached
+   *   HEAD (history was rewritten/recreated - ask the user, never propagate
+   *   "deletions")
+   * - unverifiable: the walk limit was hit, a cycle appeared, or the API
+   *   failed (refuse to guess - skip the sync)
    *
-   * Parent-walk is used instead of the compare API because Gitea only gained
-   * a compare endpoint in v1.22 (and it lacks ahead/behind fields) and
-   * GitLab's compare semantics are direction-sensitive.
+   * A first-parent-only walk is NOT sufficient: the desktop Git backend
+   * commits locally and then runs `git pull --no-rebase`, which produces a
+   * merge commit whose first-parent chain excludes the commits pushed by the
+   * API backend. Those commits sit on the second-parent line, and deleting
+   * files they affect is exactly the case this guard must not misread as a
+   * reset.
    */
   private async checkRemoteHistory(
     cachedHeadSha: string,
     currentHeadSha: string
   ): Promise<'healthy' | 'reset' | 'unverifiable'> {
-    const MAX_STEPS = 500;
+    const MAX_COMMITS = 1000;
     const visited = new Set<string>();
-    let sha = currentHeadSha;
+    const queued = new Set<string>([currentHeadSha]);
+    const parentCache = new Map<string, string[]>();
+    const queue: string[] = [currentHeadSha];
 
-    for (let i = 0; i <= MAX_STEPS; i++) {
-      if (sha === cachedHeadSha) return 'healthy';
-      if (visited.has(sha)) return 'unverifiable'; // cycle - cannot verify
+    while (queue.length > 0) {
+      if (visited.size > MAX_COMMITS) {
+        this.log('checkRemoteHistory: exceeded', MAX_COMMITS, 'commits');
+        return 'unverifiable';
+      }
+
+      const sha = queue.shift()!;
+      if (sha === cachedHeadSha) {
+        this.log('checkRemoteHistory: found cached HEAD after walking', visited.size, 'commit(s)');
+        return 'healthy';
+      }
+      if (visited.has(sha)) continue;
       visited.add(sha);
 
-      let parents: string[];
+      let parents: string[] | null = null;
       try {
-        parents = await this.getCommitParents(sha);
+        const cachedParents = parentCache.get(sha);
+        parents = cachedParents ?? await this.getCommitParents(sha);
+        if (parents !== null) parentCache.set(sha, parents);
       } catch (error) {
         this.log('checkRemoteHistory: error fetching commit', sha, getErrorMessage(error));
         return 'unverifiable';
       }
-      if (parents.length === 0) {
-        // Walked past the root without finding the cached HEAD
-        this.log('checkRemoteHistory: reached root at', sha, 'without finding', cachedHeadSha);
-        return 'reset';
+      // Missing parent information cannot prove (or disprove) ancestry
+      if (parents === null) return 'unverifiable';
+
+      for (const parent of parents) {
+        if (queued.has(parent)) continue;
+        queued.add(parent);
+        queue.push(parent);
       }
-      sha = parents[0];
     }
 
-    this.log('checkRemoteHistory: exceeded', MAX_STEPS, 'steps');
-    return 'unverifiable';
+    this.log('checkRemoteHistory: reached the root without finding', cachedHeadSha);
+    return 'reset';
   }
 
   /**
