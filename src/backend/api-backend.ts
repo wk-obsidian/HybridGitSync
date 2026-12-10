@@ -1752,19 +1752,36 @@ export class ApiBackend extends SyncBackend {
       );
       for (const dir of pruneOrder) {
         try {
-          // Do NOT probe with adapter.list() first: Obsidian's directory
-          // listing can lag behind adapter.remove() within the same sync, so
-          // a folder emptied moments ago still looks non-empty and the
-          // prune silently skips it. A non-recursive rmdir is the
-          // authoritative emptiness check - it only succeeds on a folder
-          // that is actually empty on disk.
-          await this.vault.adapter.rmdir(dir, false);
+          // Obsidian's directory listing can lag behind adapter.remove()
+          // within the same sync, so give the watcher a few chances to
+          // catch up before deciding the folder is not empty.
+          let empty = false;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const listing = await this.vault.adapter.list(dir);
+            if (listing.files.length === 0 && listing.folders.length === 0) {
+              empty = true;
+              break;
+            }
+            if (attempt < 2) {
+              await new Promise<void>(resolve => window.setTimeout(resolve, 100));
+            }
+          }
+          if (!empty) {
+            // Still holds files that are not part of this sync - keep it.
+            this.log('Directory still has entries, keeping:', dir);
+            continue;
+          }
+
+          // recursive:true is required: the desktop adapter maps rmdir to
+          // fs.rm, which refuses a directory when recursive is false
+          // ("Path is a directory: rm returned EISDIR"). The folder was
+          // verified empty immediately above, so nothing else is removed.
+          await this.vault.adapter.rmdir(dir, true);
           this.log('Removed empty directory:', dir);
         } catch (e) {
           const msg = getErrorMessage(e);
-          if (/not empty|ENOTEMPTY|directory not empty/i.test(msg)) {
-            // Still holds files that are not part of this sync - keep it.
-            this.log('Directory still has entries, keeping:', dir);
+          if (/ENOENT|no such file/i.test(msg)) {
+            this.log('Directory already gone:', dir);
           } else {
             this.logger.warn('Failed to remove empty directory', dir, msg);
           }
