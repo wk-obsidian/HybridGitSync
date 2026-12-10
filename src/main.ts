@@ -497,7 +497,7 @@ export default class HybridGitSyncPlugin extends Plugin {
           // Show skipped files notification
           if (result.skipped && result.skipped.length > 0) {
             const skippedMsg = result.skipped
-              .map(f => `${f.path} (${this.formatFileSize(f.size)})`)
+              .map(f => `${f.path} (${this.formatFileSize(f.size)}) — ${f.reason}`)
               .join('\n');
             this.showNotice(t('sync.skippedFiles', {
               count: String(result.skipped.length),

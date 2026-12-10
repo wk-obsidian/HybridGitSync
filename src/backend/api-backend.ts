@@ -1574,14 +1574,25 @@ export class ApiBackend extends SyncBackend {
               if (filesWithContent.length === 0) continue;
 
               // LFS objects first (decision #10): a failed upload must never
-              // leave a dangling pointer committed
+              // leave a dangling pointer committed.
+              //
+              // A transfer failure is reported per file instead of failing
+              // the whole sync: one unreachable object-storage endpoint must
+              // not block unrelated notes from syncing. The file stays out
+              // of the commit, so no pointer is ever left dangling.
               const lfsFailed = new Set<string>();
               for (const obj of pendingLfs) {
                 try {
                   await this.getLfsClient().upload(obj.oid, obj.size, obj.data);
                 } catch (e) {
                   lfsFailed.add(obj.path);
-                  errors.push(`lfs upload ${obj.path}: ${getErrorMessage(e)}`);
+                  const reason = getErrorMessage(e);
+                  this.logger.warn(`LFS upload failed for ${obj.path}:`, reason);
+                  skippedFiles.push({
+                    path: obj.path,
+                    size: obj.size,
+                    reason: t('file.lfsUploadFailedReason', { message: reason }),
+                  });
                 }
               }
               const commitItems = filesWithContent.filter(f => !lfsFailed.has(f.path));
@@ -1742,14 +1753,25 @@ export class ApiBackend extends SyncBackend {
       for (const dir of pruneOrder) {
         try {
           const listing = await this.vault.adapter.list(dir);
-          if (listing.files.length === 0 && listing.folders.length === 0) {
-            // rmdir is non-recursive by design here: the folder is verified
+          if (listing.files.length > 0 || listing.folders.length > 0) {
+            this.log('Directory still has entries, keeping:', dir, listing);
+            continue;
+          }
+
+          // Prefer Obsidian's own delete so the vault index is updated with
+          // the removal; fall back to the raw adapter when the folder is not
+          // known to the vault yet.
+          const folder = this.vault.getAbstractFileByPath(dir);
+          if (folder) {
+            await this.vault.delete(folder);
+          } else {
+            // rmdir is non-recursive by design: the folder was verified
             // empty just above, so a recursive delete can never fire.
             await this.vault.adapter.rmdir(dir, false);
-            this.log('Removed empty directory:', dir);
           }
+          this.log('Removed empty directory:', dir);
         } catch (e) {
-          this.log('Failed to remove empty directory', dir, getErrorMessage(e));
+          this.logger.warn('Failed to remove empty directory', dir, getErrorMessage(e));
         }
       }
 
@@ -1792,6 +1814,13 @@ export class ApiBackend extends SyncBackend {
       // Step 14: Save sync state
       this.stateManager.setRepoId(this.buildRepoId());
       await this.stateManager.save();
+
+      // Surface the individual failures - the user-facing summary only has a
+      // count, and the memory log is the only place the details can be read
+      // afterwards ("View logs").
+      if (errors.length > 0) {
+        this.logger.error(`Sync completed with ${errors.length} error(s):\n${errors.join('\n')}`);
+      }
 
       // Build message using i18n
       let message: string;
