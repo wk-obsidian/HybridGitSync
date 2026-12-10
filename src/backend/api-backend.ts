@@ -1752,26 +1752,22 @@ export class ApiBackend extends SyncBackend {
       );
       for (const dir of pruneOrder) {
         try {
-          const listing = await this.vault.adapter.list(dir);
-          if (listing.files.length > 0 || listing.folders.length > 0) {
-            this.log('Directory still has entries, keeping:', dir, listing);
-            continue;
-          }
-
-          // Prefer Obsidian's own delete so the vault index is updated with
-          // the removal; fall back to the raw adapter when the folder is not
-          // known to the vault yet.
-          const folder = this.vault.getAbstractFileByPath(dir);
-          if (folder) {
-            await this.vault.delete(folder);
-          } else {
-            // rmdir is non-recursive by design: the folder was verified
-            // empty just above, so a recursive delete can never fire.
-            await this.vault.adapter.rmdir(dir, false);
-          }
+          // Do NOT probe with adapter.list() first: Obsidian's directory
+          // listing can lag behind adapter.remove() within the same sync, so
+          // a folder emptied moments ago still looks non-empty and the
+          // prune silently skips it. A non-recursive rmdir is the
+          // authoritative emptiness check - it only succeeds on a folder
+          // that is actually empty on disk.
+          await this.vault.adapter.rmdir(dir, false);
           this.log('Removed empty directory:', dir);
         } catch (e) {
-          this.logger.warn('Failed to remove empty directory', dir, getErrorMessage(e));
+          const msg = getErrorMessage(e);
+          if (/not empty|ENOTEMPTY|directory not empty/i.test(msg)) {
+            // Still holds files that are not part of this sync - keep it.
+            this.log('Directory still has entries, keeping:', dir);
+          } else {
+            this.logger.warn('Failed to remove empty directory', dir, msg);
+          }
         }
       }
 
