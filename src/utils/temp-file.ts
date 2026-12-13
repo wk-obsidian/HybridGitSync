@@ -33,7 +33,9 @@ export class TempFileManager {
   getTempPath(vaultPath: string): string {
     // Use hash of path to avoid nested directories in temp
     const hash = this.hashCode(vaultPath);
-    const ext = vaultPath.split('.').pop() || 'tmp';
+    const basename = vaultPath.split('/').pop() || '';
+    const dot = basename.lastIndexOf('.');
+    const ext = dot > 0 && dot < basename.length - 1 ? basename.slice(dot + 1) : 'tmp';
     return `${this.tempDir}/${hash}.${ext}.tmp`;
   }
 

@@ -14,7 +14,7 @@ Managing an Obsidian vault with Git across different operating systems usually r
 Instead of applying a single approach to all environments, this plugin intelligently splits the synchronization workload based on the device you are currently using:
 
 * **💻 On Desktop (Windows/Mac/Linux):** It invokes your local **Native Git client**. This guarantees maximum execution speed, reliability, and full support for complex repository histories or large assets.
-* **📱 On Mobile (iOS/Android):** It bypasses mobile OS limitations by interacting directly with cloud **REST APIs (GitHub / GitLab / Gitea)**. It reads and writes changes via lightweight HTTPS requests without requiring any local Git binary environments on your phone.
+* **📱 On Mobile (iOS/Android):** It bypasses mobile OS limitations by interacting directly with cloud **REST APIs (GitHub / GitLab / Gitea / Forgejo)**. It reads and writes changes via lightweight HTTPS requests without requiring any local Git binary environments on your phone.
 
 ---
 
@@ -39,7 +39,7 @@ Instead of applying a single approach to all environments, this plugin intellige
 
 Setting up Hybrid Git Sync takes less than 3 minutes:
 
-1. **Repository Setup:** Initialize your Obsidian vault as a Git repository on your desktop and push it to your hosting platform (GitHub, GitLab, or Gitea).
+1. **Repository Setup:** Initialize your Obsidian vault as a Git repository on your desktop and push it to your hosting platform (GitHub, GitLab, Gitea, or Forgejo).
 2. **Generate Token:** Navigate to your Git provider's settings and create a **Personal Access Token (PAT)** with full `repo` read/write scopes.
 3. **Mobile Configuration:** Open the plugin settings on your mobile device, enter your Repository URL and the generated Token. Tap **Sync** to initiate your first transfer!
 
