@@ -102,7 +102,7 @@ export interface PluginSettings {
   branch: string;              // branch to sync
 
   // API (mobile)
-  apiProvider: 'github' | 'gitlab' | 'gitea' | 'gitee';
+  apiProvider: 'github' | 'gitlab' | 'gitea' | 'forgejo' | 'gitee';
   apiToken: string;            // Personal Access Token
   apiBaseUrl: string;          // custom API endpoint (for self-hosted)
 
@@ -326,6 +326,7 @@ export class SettingsTab extends PluginSettingTab {
         .addOption('github', 'GitHub')
         .addOption('gitlab', 'GitLab')
         .addOption('gitea', 'Gitea')
+        .addOption('forgejo', 'Forgejo')
         .addOption('gitee', 'Gitee')
         .setValue(this.plugin.settings.apiProvider)
         .onChange(async (value) => {
@@ -335,20 +336,24 @@ export class SettingsTab extends PluginSettingTab {
         }));
 
     // Show provider-specific description and placeholder for the API base URL
-    const customUrlDesc = this.plugin.settings.apiProvider === 'gitea'
-      ? t('settings.customApiUrlDescGitea')
-      : this.plugin.settings.apiProvider === 'gitee'
-        ? t('settings.customApiUrlDescGitee')
-        : this.plugin.settings.apiProvider === 'gitlab'
-          ? t('settings.customApiUrlDescGitlab')
-          : t('settings.customApiUrlDesc');
-    const customUrlPlaceholder = this.plugin.settings.apiProvider === 'gitea'
-      ? 'https://your-gitea.com/api/v1'
-      : this.plugin.settings.apiProvider === 'gitee'
-        ? 'https://gitee.com/api/v5'
-        : this.plugin.settings.apiProvider === 'gitlab'
-          ? 'https://gitlab.com/api/v4'
-          : 'https://api.github.com';
+    const customUrlDesc = this.plugin.settings.apiProvider === 'forgejo'
+      ? t('settings.customApiUrlDescForgejo')
+      : this.plugin.settings.apiProvider === 'gitea'
+        ? t('settings.customApiUrlDescGitea')
+        : this.plugin.settings.apiProvider === 'gitee'
+          ? t('settings.customApiUrlDescGitee')
+          : this.plugin.settings.apiProvider === 'gitlab'
+            ? t('settings.customApiUrlDescGitlab')
+            : t('settings.customApiUrlDesc');
+    const customUrlPlaceholder = this.plugin.settings.apiProvider === 'forgejo'
+      ? 'https://codeberg.org/api/v1'
+      : this.plugin.settings.apiProvider === 'gitea'
+        ? 'https://your-gitea.com/api/v1'
+        : this.plugin.settings.apiProvider === 'gitee'
+          ? 'https://gitee.com/api/v5'
+          : this.plugin.settings.apiProvider === 'gitlab'
+            ? 'https://gitlab.com/api/v4'
+            : 'https://api.github.com';
 
     new Setting(el)
       .setName(t('settings.customApiUrl'))

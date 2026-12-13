@@ -16,7 +16,7 @@ import { getErrorMessage, toError } from '../utils/error';
 import { isBinaryFile } from '../utils/binary';
 import { TempFileManager } from '../utils/temp-file';
 
-export type ApiProvider = 'github' | 'gitlab' | 'gitea' | 'gitee';
+export type ApiProvider = 'github' | 'gitlab' | 'gitea' | 'forgejo' | 'gitee';
 
 interface ApiConfig {
   provider: ApiProvider;
@@ -49,6 +49,7 @@ interface GitTreeItem {
 
 interface GitTreeResponse {
   tree: GitTreeItem[];
+  truncated?: boolean;
 }
 
 /** GitHub/Gitea/Gitee git ref response */
@@ -147,12 +148,10 @@ export class ApiBackend extends SyncBackend {
         this.baseUrl = `${normalized}/api/v4`;
       }
     }
-    // Gitea serves its API under /api/v1 - normalize self-hosted base URLs
-    if (config.provider === 'gitea') {
+    // Gitea and Forgejo serve their APIs under /api/v1 - normalize self-hosted base URLs
+    if (config.provider === 'gitea' || config.provider === 'forgejo') {
       const normalized = this.baseUrl.replace(/\/+$/, '');
-      if (!normalized.endsWith('/api/v1')) {
-        this.baseUrl = `${normalized}/api/v1`;
-      }
+      this.baseUrl = normalized.endsWith('/api/v1') ? normalized : `${normalized}/api/v1`;
     }
     this.stateManager = new SyncStateManager(vault);
     this.gitignore = gitignore || new GitignoreRules(vault.configDir);
@@ -338,7 +337,7 @@ export class ApiBackend extends SyncBackend {
         );
         return Array.isArray(branches) && branches.length === 0;
       }
-      if (this.config.provider === 'gitea') {
+      if (this.config.provider === 'gitea' || this.config.provider === 'forgejo') {
         // Gitea has no Git Data API - check the branches endpoint instead
         // Gitea returns null (not []) for empty repos
         const branches = await this.apiRequest<unknown[]>('GET',
@@ -1697,7 +1696,7 @@ export class ApiBackend extends SyncBackend {
                 try {
                   const fileData = await this.apiRequest<{ sha: string }>(
                     'GET',
-                    `/repos/${this.config.repo}/contents/${path}`
+                    this.contentsPath(path)
                   );
                   await this.deleteFile(path, fileData.sha);
                   this.stateManager.removeFileState(path);
@@ -2008,7 +2007,7 @@ export class ApiBackend extends SyncBackend {
       }
 
       const data = await this.apiRequest<GitHubFileContent>('GET',
-        `/repos/${this.config.repo}/contents/${path}?ref=${this.config.branch}`
+        `${this.contentsPath(path)}?ref=${encodeURIComponent(this.config.branch)}`
       );
       if (data.type !== 'file') return null;
 
@@ -2329,7 +2328,7 @@ export class ApiBackend extends SyncBackend {
         try {
           const existing = await this.apiRequest<{ sha: string }>(
             'GET',
-            `/repos/${this.config.repo}/contents/${file.path}`,
+            this.contentsPath(file.path),
             undefined,
             { silentNotFound: true }
           );
@@ -2350,7 +2349,7 @@ export class ApiBackend extends SyncBackend {
         }
 
         const method = this.contentsWriteMethod(!existingSha);
-        await this.apiRequest(method, `/repos/${this.config.repo}/contents/${file.path}`, body);
+        await this.apiRequest(method, this.contentsPath(file.path), body);
       }
       return { success: true };
     } catch (e: unknown) {
@@ -2486,7 +2485,7 @@ export class ApiBackend extends SyncBackend {
       try {
         const method = this.contentsWriteMethod(!sha);
         const data = await this.apiRequest<PutFileResponse>(method,
-          `/repos/${this.config.repo}/contents/${path}`, body
+          this.contentsPath(path), body
         );
         const contentHash = isBinary
           ? await this.gitBlobSha1Binary(content)
@@ -2601,7 +2600,7 @@ export class ApiBackend extends SyncBackend {
       try {
         const method = this.contentsWriteMethod(!sha);
         const data = await this.apiRequest<PutFileResponse>(method,
-          `/repos/${this.config.repo}/contents/${path}`, body
+          this.contentsPath(path), body
         );
         return { sha: data.content.sha };
       } catch (error) {
@@ -2631,7 +2630,7 @@ export class ApiBackend extends SyncBackend {
       return;
     }
     await this.apiRequest('DELETE',
-      `/repos/${this.config.repo}/contents/${path}`, {
+      this.contentsPath(path), {
         message: `delete: ${path}`,
         sha,
         branch: this.config.branch,
@@ -2658,7 +2657,7 @@ export class ApiBackend extends SyncBackend {
         }));
       }
       const data = await this.apiRequest<GitHubContentsItem[]>('GET',
-        `/repos/${this.config.repo}/contents/${path}?ref=${this.config.branch}`
+        `${this.contentsPath(path)}?ref=${encodeURIComponent(this.config.branch)}`
       );
       if (!Array.isArray(data)) return [];
       return data.map((item) => ({
@@ -2700,13 +2699,13 @@ export class ApiBackend extends SyncBackend {
       return branchData?.commit?.id || '';
     }
 
-    if (this.config.provider === 'gitea' || this.config.provider === 'gitee') {
+    if (this.config.provider === 'gitea' || this.config.provider === 'forgejo' || this.config.provider === 'gitee') {
       const branchData = await this.apiRequest<Record<string, unknown>>('GET',
         `/repos/${this.config.repo}/branches/${this.config.branch}`,
         { silentNotFound: true }
       );
       const commit = branchData?.commit as Record<string, unknown> | undefined;
-      // Gitea uses commit.id, GitHub/Gitee use commit.sha
+      // Gitea/Forgejo may use commit.id; GitHub/Gitee use commit.sha
       return (commit?.sha as string) || (commit?.id as string) || '';
     }
 
@@ -2731,13 +2730,13 @@ export class ApiBackend extends SyncBackend {
     try {
       let headSha: string;
 
-      if (this.config.provider === 'gitea' || this.config.provider === 'gitee') {
-        // Gitea/Gitee: git/refs endpoint may not work — use branches endpoint instead
+      if (this.config.provider === 'gitea' || this.config.provider === 'forgejo' || this.config.provider === 'gitee') {
+        // Gitea/Forgejo/Gitee: git/refs endpoint may not work — use branches instead
         const branchData = await this.apiRequest<{ commit?: { sha?: string } }>('GET',
           `/repos/${this.config.repo}/branches/${this.config.branch}`,
           { silentNotFound: true }
         );
-        // Gitea uses commit.id, GitHub/Gitee use commit.sha
+        // Gitea/Forgejo may use commit.id; GitHub/Gitee use commit.sha
         headSha = branchData?.commit?.sha || (branchData?.commit as Record<string, unknown>)?.id as string || '';
         if (!headSha) {
           this.logger.warn('Branch API returned no commit SHA — treating as empty repo', {
@@ -2759,11 +2758,14 @@ export class ApiBackend extends SyncBackend {
         headSha = branchInfo.object.sha;
       }
 
-      // Gitea uses ?recursive=true, GitHub uses ?recursive=1
-      const recursiveParam = this.config.provider === 'gitea' ? 'recursive=true' : 'recursive=1';
+      // Gitea/Forgejo use ?recursive=true; GitHub uses ?recursive=1
+      const recursiveParam = this.config.provider === 'gitea' || this.config.provider === 'forgejo' ? 'recursive=true' : 'recursive=1';
       const tree = await this.apiRequest<GitTreeResponse>('GET',
         `/repos/${this.config.repo}/git/trees/${headSha}?${recursiveParam}`
       );
+      if (this.config.provider === 'forgejo' && tree.truncated) {
+        throw new Error('Remote tree is truncated; refusing incomplete sync');
+      }
 
       if (tree.tree) {
         for (const item of tree.tree) {
@@ -2850,8 +2852,8 @@ export class ApiBackend extends SyncBackend {
       if (this.config.provider === 'gitlab') {
         return await this.getGitlabCommits(undefined, limit);
       }
-      // Gitea uses 'limit', GitHub uses 'per_page'
-      const limitParam = this.config.provider === 'gitea' ? 'limit' : 'per_page';
+      // Gitea/Forgejo use 'limit'; GitHub uses 'per_page'
+      const limitParam = this.config.provider === 'gitea' || this.config.provider === 'forgejo' ? 'limit' : 'per_page';
       const data = await this.apiRequest<Array<Record<string, unknown>>>('GET',
         `/repos/${this.config.repo}/commits?sha=${this.config.branch}&${limitParam}=${limit}`
       );
@@ -2900,7 +2902,7 @@ export class ApiBackend extends SyncBackend {
         return await this.getGitlabCommitDetails(sha);
       }
       const data = await this.apiRequest<Record<string, unknown>>('GET',
-        `/repos/${this.config.repo}/commits/${sha}`
+        `/repos/${this.config.repo}/${this.config.provider === 'forgejo' ? 'git/' : ''}commits/${sha}`
       );
       const commitData = data.commit as Record<string, unknown>;
       const author = commitData.author as Record<string, string>;
@@ -2913,8 +2915,8 @@ export class ApiBackend extends SyncBackend {
         files: files.map((f) => ({
           path: f.filename as string,
           status: f.status as string,
-          additions: f.additions as number,
-          deletions: f.deletions as number,
+          additions: (f.additions as number) ?? 0,
+          deletions: (f.deletions as number) ?? 0,
           previousPath: f.previous_filename as string | undefined,
         })),
       };
@@ -3074,8 +3076,8 @@ export class ApiBackend extends SyncBackend {
    * - `null` when the response does not expose parent information, so an
    *   unexpected payload is never mistaken for a root commit
    *
-   * GitHub/Gitea expose `parents` on the commit endpoint; GitLab uses
-   * `parent_ids` on the same-shaped response.
+   * GitHub-style commit responses expose `parents`. Forgejo's single-commit
+   * route is /git/commits/{sha}; GitLab exposes `parent_ids` instead.
    */
   private async getCommitParents(sha: string): Promise<string[] | null> {
     if (this.config.provider === 'gitlab') {
@@ -3087,7 +3089,7 @@ export class ApiBackend extends SyncBackend {
       return ids.filter((id): id is string => typeof id === 'string' && id !== '');
     }
     const data = await this.apiRequest<Record<string, unknown>>('GET',
-      `/repos/${this.config.repo}/commits/${sha}`
+      `/repos/${this.config.repo}/${this.config.provider === 'forgejo' ? 'git/' : ''}commits/${sha}`
     );
     const parents = data?.parents;
     if (!Array.isArray(parents)) return null;
@@ -3170,10 +3172,10 @@ export class ApiBackend extends SyncBackend {
       if (this.config.provider === 'gitlab') {
         return await this.getGitlabCommits(path, limit);
       }
-      // Gitea uses 'limit', GitHub uses 'per_page'
-      const limitParam = this.config.provider === 'gitea' ? 'limit' : 'per_page';
+      // Gitea/Forgejo use 'limit'; GitHub uses 'per_page'
+      const limitParam = this.config.provider === 'gitea' || this.config.provider === 'forgejo' ? 'limit' : 'per_page';
       const data = await this.apiRequest<Array<Record<string, unknown>>>('GET',
-        `/repos/${this.config.repo}/commits?sha=${this.config.branch}&path=${path}&${limitParam}=${limit}`
+        `/repos/${this.config.repo}/commits?sha=${encodeURIComponent(this.config.branch)}&path=${encodeURIComponent(path)}&${limitParam}=${limit}`
       );
       return data.map((commit) => {
         const commitData = commit.commit as Record<string, unknown>;
@@ -3207,7 +3209,7 @@ export class ApiBackend extends SyncBackend {
         return data.content;
       }
       const data = await this.apiRequest<FileContent>('GET',
-        `/repos/${this.config.repo}/contents/${path}?ref=${sha}`
+        `${this.contentsPath(path)}?ref=${encodeURIComponent(sha)}`
       );
       if (data.encoding === 'base64') {
         // For binary files, we still return string for history view
@@ -3318,11 +3320,17 @@ export class ApiBackend extends SyncBackend {
     return encodeURIComponent(this.config.repo);
   }
 
+  /** Encode each vault path segment before adding it to a Contents API route. */
+  private contentsPath(path: string): string {
+    return `/repos/${this.config.repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`;
+  }
+
   private getDefaultBaseUrl(provider: ApiProvider): string {
     switch (provider) {
       case 'github': return 'https://api.github.com';
       case 'gitlab': return 'https://gitlab.com/api/v4';
       case 'gitea': return 'https://gitea.com/api/v1';
+      case 'forgejo': return 'https://codeberg.org/api/v1';
       case 'gitee': return 'https://gitee.com/api/v5';
     }
   }
